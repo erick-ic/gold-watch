@@ -1,7 +1,7 @@
 {
   "name": "GoldWatch · 黄金实时行情与到价提醒",
   "short_name": "GoldWatch",
-  "description": "伦敦金、上金所 Au99.99、黄金 T+D 与浙商积存金实时行情监测，支持目标价格区间与到价提醒。",
+  "description": "伦敦金、上金所 Au99.99、黄金 T+D 与浙商/民生积存金实时行情监测，支持自定义跌破/涨破到价提醒。",
   "start_url": ".",
   "scope": ".",
   "display": "standalone",

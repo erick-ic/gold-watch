@@ -357,18 +357,20 @@ export function evaluateAlertsForSubscription(
     if (!bounds) continue;
 
     const runtime = subscription.runtime[id] ?? { zone: 'outside' as const, lastTriggeredAt: 0 };
-    const inside = isInRange(bounds, quote.price);
-    const trigger = inside && runtime.zone !== 'inside' && now - runtime.lastTriggeredAt >= ALERT_COOLDOWN_MS;
+    const hitSide = matchTriggerSide(bounds, quote.price);
+    const triggered = hitSide !== null;
+    const trigger =
+      triggered && runtime.zone !== 'inside' && now - runtime.lastTriggeredAt >= ALERT_COOLDOWN_MS;
 
-    if (trigger) {
-      const meta = formatPushNotification(id, quote.price, bounds);
+    if (trigger && hitSide) {
+      const meta = formatPushNotification(id, quote.price, bounds, hitSide);
       alerts.push({
         instrument: id, quote,
         title: meta.title, body: meta.body, tag: meta.tag,
       });
       subscription.runtime[id] = { zone: 'inside', lastTriggeredAt: now };
     } else {
-      subscription.runtime[id] = { ...runtime, zone: inside ? 'inside' : 'outside' };
+      subscription.runtime[id] = { ...runtime, zone: triggered ? 'inside' : 'outside' };
     }
   }
 
@@ -385,11 +387,14 @@ function normalizeBounds(
   return { low, high };
 }
 
-function isInRange(bounds: { low: number | null; high: number | null }, price: number): boolean {
-  if (!Number.isFinite(price)) return false;
-  if (bounds.low !== null && price < bounds.low) return false;
-  if (bounds.high !== null && price > bounds.high) return false;
-  return true;
+function matchTriggerSide(
+  bounds: { low: number | null; high: number | null },
+  price: number,
+): 'below' | 'above' | null {
+  if (!Number.isFinite(price)) return null;
+  if (bounds.low !== null && price <= bounds.low) return 'below';
+  if (bounds.high !== null && price >= bounds.high) return 'above';
+  return null;
 }
 
 function isPositive(value: number | null): value is number {

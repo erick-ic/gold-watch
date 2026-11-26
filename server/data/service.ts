@@ -1,4 +1,13 @@
 import { INSTRUMENT_IDS, TROY_OUNCE_GRAMS, type InstrumentId } from '../../shared/instruments.js';
+import {
+  BANK_GOLD_IDS,
+  filterPointsForBeijingDay,
+  getBeijingDateKey,
+  hasSeriesChanged,
+  isBankGoldId,
+  mergeIntradayPoints,
+  type BankGoldId,
+} from '../../shared/intraday.js';
 import type {
   HistoryPoint,
   MarketSession,
@@ -7,6 +16,11 @@ import type {
   QuoteSource,
 } from '../../shared/types.js';
 import { getMarketSession } from '../../shared/sessions.js';
+import {
+  cleanupNonTodayBankFiles,
+  loadTodayBankIntraday,
+  saveTodayBankIntraday,
+} from '../intradayStore.js';
 import { fetchEastmoneyQuotes, fetchEastmoneyHistory, hasEastmoneyQuote } from './eastmoney.js';
 import { fetchMinshengGoldQuote, fetchZheshangGoldQuote } from './jdgold.js';
 import { fetchGoldSpotUsd, fetchUsdCny } from './fallback.js';
@@ -24,6 +38,72 @@ import {
 
 /** 无第三方分时接口的品种，由服务端按轮询节奏累积采样点 */
 const sessionSeries = new Map<InstrumentId, HistoryPoint[]>();
+
+/** 银行积存金当日采样磁盘缓存状态（跨北京时间自然日自动清理） */
+const BANK_DISK_FLUSH_MS = 30_000;
+let bankSessionDate = '';
+let bankHydrated = false;
+let lastBankDiskFlushAt = 0;
+let lastPersistedBankSeries: Record<BankGoldId, HistoryPoint[]> = {
+  zsjcg: [],
+  msjcg: [],
+};
+
+function ensureBankSessionHydrated(now = Date.now()): string {
+  const todayKey = getBeijingDateKey(now);
+  if (!bankHydrated) {
+    bankHydrated = true;
+    bankSessionDate = todayKey;
+    const loaded = loadTodayBankIntraday(now, HISTORY_MAX_POINTS);
+    for (const id of BANK_GOLD_IDS) {
+      const merged = mergeIntradayPoints(
+        loaded.series[id],
+        sessionSeries.get(id) ?? [],
+        todayKey,
+        HISTORY_MAX_POINTS,
+      );
+      sessionSeries.set(id, merged);
+      lastPersistedBankSeries[id] = [...loaded.series[id]];
+    }
+    return todayKey;
+  }
+
+  if (bankSessionDate !== todayKey) {
+    bankSessionDate = todayKey;
+    cleanupNonTodayBankFiles(todayKey);
+    for (const id of BANK_GOLD_IDS) {
+      const filtered = filterPointsForBeijingDay(sessionSeries.get(id) ?? [], todayKey);
+      sessionSeries.set(id, filtered);
+      lastPersistedBankSeries[id] = [];
+    }
+  }
+  return todayKey;
+}
+
+function flushBankIntradayToDisk(now = Date.now(), force = false): void {
+  if (!bankHydrated) return;
+  if (!force && now - lastBankDiskFlushAt < BANK_DISK_FLUSH_MS) return;
+  const todayKey = ensureBankSessionHydrated(now);
+  const current: Record<BankGoldId, HistoryPoint[]> = {
+    zsjcg: filterPointsForBeijingDay(sessionSeries.get('zsjcg') ?? [], todayKey),
+    msjcg: filterPointsForBeijingDay(sessionSeries.get('msjcg') ?? [], todayKey),
+  };
+  const changed = BANK_GOLD_IDS.some((id) =>
+    hasSeriesChanged(lastPersistedBankSeries[id], current[id]),
+  );
+  if (!changed) return;
+
+  saveTodayBankIntraday({
+    date: todayKey,
+    updatedAt: now,
+    series: current,
+  });
+  lastBankDiskFlushAt = now;
+  lastPersistedBankSeries = {
+    zsjcg: [...current.zsjcg],
+    msjcg: [...current.msjcg],
+  };
+}
 
 /** 银行积存金刷新节流：源本身更新慢，避免 2s 轮询把它们打成高频请求 */
 const BANK_GOLD_MIN_REFRESH_MS = 6000;
@@ -119,6 +199,7 @@ class MarketService {
 
   start(): void {
     if (this.timer) return;
+    ensureBankSessionHydrated();
     void this.refresh().catch(() => undefined);
     this.timer = setInterval(() => {
       void this.refresh().catch(() => undefined);
@@ -127,6 +208,7 @@ class MarketService {
   }
 
   stop(): void {
+    flushBankIntradayToDisk(Date.now(), true);
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.listeners.clear();
@@ -309,15 +391,30 @@ class MarketService {
       return now - quote.quoteTime > QUOTE_STALE_MS ? { ...quote, stale: true } : quote;
     });
 
-    // 所有品种都累积采样：东方财富分时接口常被限流/重置，
-    // 此时用它作为图表兜底，避免分时区整块空白
+    // 所有品种都累积采样：银行积存金严格按北京时间当日过滤并定期落盘，
+    // 其他品种用于东方财富分时接口失败时的兜底，避免分时区整块空白
+    const todayKey = ensureBankSessionHydrated(now);
     for (const quote of annotatedQuotes) {
+      if (isBankGoldId(quote.id)) {
+        if (quote.stale || quote.derived) continue;
+        sessionSeries.set(
+          quote.id,
+          mergeIntradayPoints(
+            sessionSeries.get(quote.id) ?? [],
+            [{ t: quote.quoteTime ?? now, p: quote.price }],
+            todayKey,
+            HISTORY_MAX_POINTS,
+          ),
+        );
+        continue;
+      }
       const points = sessionSeries.get(quote.id) ?? [];
       sessionSeries.set(
         quote.id,
         appendSample(points, { t: quote.quoteTime ?? now, p: quote.price }, HISTORY_MAX_POINTS),
       );
     }
+    flushBankIntradayToDisk(now);
 
     const degraded =
       annotatedQuotes.length < INSTRUMENT_IDS.length ||
@@ -481,6 +578,21 @@ export async function getHistory(
   fetchedAt: number;
   stale: boolean;
 }> {
+  if (isBankGoldId(id)) {
+    const now = Date.now();
+    const todayKey = ensureBankSessionHydrated(now);
+    const points = filterPointsForBeijingDay(sessionSeries.get(id) ?? [], todayKey);
+    sessionSeries.set(id, points);
+    return {
+      id,
+      prevClose,
+      points,
+      source: 'session',
+      fetchedAt: now,
+      stale: points.length === 0,
+    };
+  }
+
   const cached = historyCache.get(id);
   if (cached && Date.now() - cached.at < HISTORY_TTL_MS) {
     return {

@@ -113,8 +113,28 @@ export function Chart({ points, meta, prevClose, target }: ChartProps) {
 
     const values = sampled.map((point) => point.p);
     if (prevClose !== null && Number.isFinite(prevClose)) values.push(prevClose);
-    if (target?.low !== null && target?.low !== undefined) values.push(target.low);
-    if (target?.high !== null && target?.high !== undefined) values.push(target.high);
+
+    // 只将靠近当前走势的提醒价纳入 Y 轴缩放；过远的提醒价改为贴边标注，避免把分时曲线压扁
+    const seriesMin = Math.min(...values);
+    const seriesMax = Math.max(...values);
+    const seriesSpan = Math.max(seriesMax - seriesMin, Math.abs(seriesMax) * 0.004, 0.2);
+    const maxOffset = seriesSpan * 1.5;
+    if (
+      target?.low !== null &&
+      target?.low !== undefined &&
+      target.low >= seriesMin - maxOffset &&
+      target.low <= seriesMax + maxOffset
+    ) {
+      values.push(target.low);
+    }
+    if (
+      target?.high !== null &&
+      target?.high !== undefined &&
+      target.high >= seriesMin - maxOffset &&
+      target.high <= seriesMax + maxOffset
+    ) {
+      values.push(target.high);
+    }
 
     const rawMin = Math.min(...values);
     const rawMax = Math.max(...values);
@@ -271,61 +291,76 @@ export function Chart({ points, meta, prevClose, target }: ChartProps) {
 
             {target && (target.low !== null || target.high !== null) && (
               <g>
-                {target.low !== null && target.high !== null && (
-                  <rect
-                    x={geometry.plotLeft}
-                    y={geometry.yOf(target.high)}
-                    width={geometry.plotWidth}
-                    height={Math.max(1, geometry.yOf(target.low) - geometry.yOf(target.high))}
-                    fill="var(--accent)"
-                    opacity="0.07"
-                  />
-                )}
-                {target.high !== null && (
-                  <line
-                    x1={geometry.plotLeft}
-                    y1={geometry.yOf(target.high)}
-                    x2={geometry.plotRight}
-                    y2={geometry.yOf(target.high)}
-                    stroke="var(--accent)"
-                    strokeWidth="1"
-                    strokeDasharray="5 4"
-                    opacity="0.5"
-                  />
-                )}
-                {target.low !== null && (
-                  <line
-                    x1={geometry.plotLeft}
-                    y1={geometry.yOf(target.low)}
-                    x2={geometry.plotRight}
-                    y2={geometry.yOf(target.low)}
-                    stroke="var(--accent)"
-                    strokeWidth="1"
-                    strokeDasharray="5 4"
-                    opacity="0.5"
-                  />
-                )}
-                <text
-                  className="chart-band-label"
-                  x={geometry.plotRight - 6}
-                  textAnchor="end"
-                  y={Math.min(
-                    geometry.plotBottom - 6,
-                    Math.max(
-                      geometry.plotTop + 10,
-                      target.low !== null && target.high !== null
-                        ? geometry.yOf(target.high) +
-                            (geometry.yOf(target.low) - geometry.yOf(target.high) > 24 ? 13 : -6)
-                        : target.high !== null
-                          ? geometry.yOf(target.high) - 6
-                          : target.low !== null
-                            ? geometry.yOf(target.low) - 6
-                            : geometry.plotTop + 12,
-                    ),
-                  )}
-                >
-                  目标区间
-                </text>
+                {target.high !== null &&
+                  (target.high <= geometry.yMax && target.high >= geometry.yMin ? (
+                    <>
+                      <line
+                        x1={geometry.plotLeft}
+                        y1={geometry.yOf(target.high)}
+                        x2={geometry.plotRight}
+                        y2={geometry.yOf(target.high)}
+                        stroke="var(--accent)"
+                        strokeWidth="1"
+                        strokeDasharray="5 4"
+                        opacity="0.55"
+                      />
+                      <text
+                        className="chart-band-label"
+                        x={geometry.plotRight - 6}
+                        textAnchor="end"
+                        y={Math.min(
+                          geometry.plotBottom - 6,
+                          Math.max(geometry.plotTop + 10, geometry.yOf(target.high) - 5),
+                        )}
+                      >
+                        涨破 ≥ {formatPrice(target.high, meta.decimals)}
+                      </text>
+                    </>
+                  ) : (
+                    <text
+                      className="chart-band-label"
+                      x={geometry.plotRight - 6}
+                      textAnchor="end"
+                      y={target.high > geometry.yMax ? geometry.plotTop + 10 : geometry.plotBottom - 6}
+                    >
+                      {target.high > geometry.yMax ? '↑' : '↓'} 涨破 ≥ {formatPrice(target.high, meta.decimals)}
+                    </text>
+                  ))}
+                {target.low !== null &&
+                  (target.low <= geometry.yMax && target.low >= geometry.yMin ? (
+                    <>
+                      <line
+                        x1={geometry.plotLeft}
+                        y1={geometry.yOf(target.low)}
+                        x2={geometry.plotRight}
+                        y2={geometry.yOf(target.low)}
+                        stroke="var(--accent)"
+                        strokeWidth="1"
+                        strokeDasharray="5 4"
+                        opacity="0.55"
+                      />
+                      <text
+                        className="chart-band-label"
+                        x={geometry.plotRight - 6}
+                        textAnchor="end"
+                        y={Math.min(
+                          geometry.plotBottom - 6,
+                          Math.max(geometry.plotTop + 10, geometry.yOf(target.low) + 12),
+                        )}
+                      >
+                        跌破 ≤ {formatPrice(target.low, meta.decimals)}
+                      </text>
+                    </>
+                  ) : (
+                    <text
+                      className="chart-band-label"
+                      x={geometry.plotRight - 6}
+                      textAnchor="end"
+                      y={target.low < geometry.yMin ? geometry.plotBottom - 6 : geometry.plotTop + 10}
+                    >
+                      {target.low < geometry.yMin ? '↓' : '↑'} 跌破 ≤ {formatPrice(target.low, meta.decimals)}
+                    </text>
+                  ))}
               </g>
             )}
 

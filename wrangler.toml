@@ -8,6 +8,7 @@ compatibility_flags = ["nodejs_compat"]
 binding = "PUSH_KV"
 id = "f2fabfd5f16d4005989ce14e3fe0fbac"
 
-# 每 30 秒检查一次行情，对开启 Web Push 的用户做服务端到价检测
+# 每 3 分钟执行一次：持久化银行积存金当日真实分时（免费版 KV 每日 ≤ 480 次写入，留足余量）
+# 并对开启 Web Push 的用户做服务端到价检测
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/3 * * * *"]

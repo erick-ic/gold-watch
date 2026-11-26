@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   ALERT_COOLDOWN_MS,
-  isInRange,
+  isTriggered,
+  matchTriggerSide,
   normalizeRange,
   parseBounds,
   positionState,
@@ -21,34 +22,45 @@ describe('normalizeRange', () => {
   });
 });
 
-describe('isInRange', () => {
-  it('is inclusive on both edges', () => {
-    expect(isInRange({ low: 100, high: 200 }, 100)).toBe(true);
-    expect(isInRange({ low: 100, high: 200 }, 200)).toBe(true);
-    expect(isInRange({ low: 100, high: 200 }, 99.99)).toBe(false);
-    expect(isInRange({ low: 100, high: 200 }, 200.01)).toBe(false);
+describe('matchTriggerSide / isTriggered', () => {
+  it('triggers when price falls to/below low or rises to/above high', () => {
+    expect(matchTriggerSide({ low: 100, high: 200 }, 100)).toBe('below');
+    expect(matchTriggerSide({ low: 100, high: 200 }, 99.99)).toBe('below');
+    expect(matchTriggerSide({ low: 100, high: 200 }, 200)).toBe('above');
+    expect(matchTriggerSide({ low: 100, high: 200 }, 200.01)).toBe('above');
+    expect(matchTriggerSide({ low: 100, high: 200 }, 150)).toBeNull();
+    expect(isTriggered({ low: 100, high: 200 }, 150)).toBe(false);
+    expect(isTriggered({ low: 100, high: 200 }, 99)).toBe(true);
+    expect(isTriggered({ low: 100, high: 200 }, 201)).toBe(true);
   });
 
-  it('supports open-ended ranges', () => {
-    expect(isInRange({ low: 100, high: null }, 9999)).toBe(true);
-    expect(isInRange({ low: 100, high: null }, 99)).toBe(false);
-    expect(isInRange({ low: null, high: 100 }, 1)).toBe(true);
-    expect(isInRange({ low: null, high: 100 }, 101)).toBe(false);
+  it('supports one-sided thresholds intuitively', () => {
+    // 仅设跌破价：<= 100 触发，> 100 不触发
+    expect(matchTriggerSide({ low: 100, high: null }, 99)).toBe('below');
+    expect(matchTriggerSide({ low: 100, high: null }, 100)).toBe('below');
+    expect(matchTriggerSide({ low: 100, high: null }, 101)).toBeNull();
+
+    // 仅设涨破价：>= 200 触发，< 200 不触发
+    expect(matchTriggerSide({ low: null, high: 200 }, 201)).toBe('above');
+    expect(matchTriggerSide({ low: null, high: 200 }, 200)).toBe('above');
+    expect(matchTriggerSide({ low: null, high: 200 }, 199)).toBeNull();
   });
 
   it('rejects non-finite prices', () => {
-    expect(isInRange({ low: 100, high: 200 }, Number.NaN)).toBe(false);
-    expect(isInRange({ low: 100, high: 200 }, Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isTriggered({ low: 100, high: 200 }, Number.NaN)).toBe(false);
+    expect(isTriggered({ low: 100, high: 200 }, Number.POSITIVE_INFINITY)).toBe(false);
   });
 });
 
 describe('positionState', () => {
   const bounds = { low: 100, high: 200 };
 
-  it('reports position relative to the range', () => {
+  it('reports watching between thresholds and below/above when triggered', () => {
     expect(positionState(null, 150)).toBe('unset');
-    expect(positionState(bounds, 150)).toBe('inside');
+    expect(positionState(bounds, 150)).toBe('watching');
+    expect(positionState(bounds, 200)).toBe('above');
     expect(positionState(bounds, 201)).toBe('above');
+    expect(positionState(bounds, 100)).toBe('below');
     expect(positionState(bounds, 99)).toBe('below');
     expect(positionState(bounds, Number.NaN)).toBe('unset');
   });
@@ -62,21 +74,18 @@ describe('shouldTrigger', () => {
     expect(ALERT_COOLDOWN_MS).toBe(60_000);
   });
 
-  it('fires only when price crosses into the range', () => {
+  it('fires only when price crosses into triggered side', () => {
     expect(
-      shouldTrigger({ bounds, price: 150, wasInside: false, lastTriggeredAt: 0, now }),
+      shouldTrigger({ bounds, price: 99, wasTriggered: false, lastTriggeredAt: 0, now }),
     ).toBe(true);
     expect(
-      shouldTrigger({ bounds, price: 150, wasInside: true, lastTriggeredAt: 0, now }),
+      shouldTrigger({ bounds, price: 99, wasTriggered: true, lastTriggeredAt: 0, now }),
     ).toBe(false);
     expect(
-      shouldTrigger({ bounds, price: 250, wasInside: false, lastTriggeredAt: 0, now }),
+      shouldTrigger({ bounds, price: 150, wasTriggered: false, lastTriggeredAt: 0, now }),
     ).toBe(false);
-  });
-
-  it('fires on the range edge', () => {
     expect(
-      shouldTrigger({ bounds, price: 200, wasInside: false, lastTriggeredAt: 0, now }),
+      shouldTrigger({ bounds, price: 200, wasTriggered: false, lastTriggeredAt: 0, now }),
     ).toBe(true);
   });
 
@@ -84,8 +93,8 @@ describe('shouldTrigger', () => {
     expect(
       shouldTrigger({
         bounds,
-        price: 150,
-        wasInside: false,
+        price: 205,
+        wasTriggered: false,
         lastTriggeredAt: now - 1000,
         now,
       }),
@@ -93,8 +102,8 @@ describe('shouldTrigger', () => {
     expect(
       shouldTrigger({
         bounds,
-        price: 150,
-        wasInside: false,
+        price: 205,
+        wasTriggered: false,
         lastTriggeredAt: now - ALERT_COOLDOWN_MS,
         now,
       }),
@@ -115,10 +124,13 @@ describe('parseBounds', () => {
     });
   });
 
-  it('rejects inverted bounds', () => {
-    const result = parseBounds('900', '800');
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.error).toContain('下限');
+  it('rejects inverted or equal bounds', () => {
+    const inverted = parseBounds('900', '800');
+    expect(inverted.ok).toBe(false);
+    if (!inverted.ok) expect(inverted.error).toContain('跌破提醒价');
+
+    const equal = parseBounds('800', '800');
+    expect(equal.ok).toBe(false);
   });
 
   it('rejects malformed and out-of-range values', () => {

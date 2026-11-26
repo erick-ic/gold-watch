@@ -1,4 +1,16 @@
 import { INSTRUMENT_IDS, TROY_OUNCE_GRAMS, type InstrumentId } from '../shared/instruments';
+import {
+  BANK_GOLD_IDS,
+  createEmptyBankIntradayRecord,
+  filterPointsForBeijingDay,
+  getBeijingDateKey,
+  hasSeriesChanged,
+  isBankGoldId,
+  mergeIntradayPoints,
+  normalizeBankIntradayRecord,
+  type BankGoldId,
+  type BankIntradayRecord,
+} from '../shared/intraday';
 import type { HistoryPoint, MarketSession, MarketSnapshot, Quote } from '../shared/types';
 import type { PushSubscriptionRecord, PushTargets } from '../shared/push-types';
 import { getMarketSession } from '../shared/sessions';
@@ -39,8 +51,18 @@ const QUOTE_STALE_MS = 120_000;
 const FRESH_MS = 30_000;
 const HISTORY_TTL_MS = 30_000;
 
-// Cron Worker 的行情刷新 TTL（更长，因为 Cron 本身是 30s 一次）
+// Cron Worker 的行情刷新 TTL（Cron 每 3 分钟触发一次，每次都取新行情）
 const CRON_CACHE_TTL_MS = 60_000;
+
+// 京东金融银行积存金保护：节流 + 失败指数退避，降低唯一真源被风控的概率
+const BANK_GOLD_MIN_REFRESH_MS = 10_000;
+const BANK_GOLD_BACKOFF_BASE_MS = 30_000;
+const BANK_GOLD_BACKOFF_MAX_MS = 5 * 60_000;
+
+// 银行积存金当日真实分时 KV 持久化（仅由 Cron 写入，用户请求只读）
+const BANK_KV_PREFIX = 'intraday_bank_';
+const BANK_KV_TTL_SEC = 36 * 60 * 60;
+const BANK_KV_READ_TTL_MS = 60_000;
 
 interface HistoryCacheEntry {
   points: HistoryPoint[];
@@ -48,13 +70,30 @@ interface HistoryCacheEntry {
   fetchedAt: number;
 }
 
+interface BankKvMemoryCache {
+  date: string;
+  record: BankIntradayRecord;
+  loadedAt: number;
+}
+
 interface WorkerState {
   snapshot: MarketSnapshot | null;
   fetchedAt: number;
   sessionSeries: Map<InstrumentId, HistoryPoint[]>;
+  /** 银行积存金内存采样所属的北京时间日期，跨日自动清空 */
+  bankSessionDate: string;
   historyCache: Map<InstrumentId, HistoryCacheEntry>;
   /** 会话采样写入 Edge Cache 的节流时间 */
   seriesWriteAt: Map<InstrumentId, number>;
+  /** 银行积存金上次抓取时间（节流） */
+  bankFetchAt: Record<BankGoldId, number>;
+  /** 银行积存金失败退避截止时间与连续失败次数 */
+  bankRetryAt: Record<BankGoldId, number>;
+  bankFailureCount: Record<BankGoldId, number>;
+  /** KV 当日分时的 isolate 级读取缓存，减少重复 KV 读取 */
+  bankKvCache: BankKvMemoryCache | null;
+  /** 最近一次已完成 KV 非当日 key 清理的北京时间日期 */
+  lastKvCleanupDate: string | null;
 }
 
 // Worker isolate 内模块级状态跨请求保留，充当快照缓存与分时采样累积器
@@ -62,8 +101,14 @@ const state: WorkerState = {
   snapshot: null,
   fetchedAt: 0,
   sessionSeries: new Map(),
+  bankSessionDate: '',
   historyCache: new Map(),
   seriesWriteAt: new Map(),
+  bankFetchAt: { zsjcg: 0, msjcg: 0 },
+  bankRetryAt: { zsjcg: 0, msjcg: 0 },
+  bankFailureCount: { zsjcg: 0, msjcg: 0 },
+  bankKvCache: null,
+  lastKvCleanupDate: null,
 };
 
 // Cloudflare 边缘访问国内行情源偶发失败（本地直连稳定），
@@ -123,16 +168,170 @@ function mergeSeries(
   return trimmed.map(([t, p]) => ({ t, p }));
 }
 
+function bankKvKey(dateKey: string): string {
+  return `${BANK_KV_PREFIX}${dateKey}`;
+}
+
+/** 跨北京时间自然日时自动清理内存里的非当日银行积存金采样点 */
+function ensureBankSessionDate(todayKey: string): void {
+  if (state.bankSessionDate === todayKey) return;
+  state.bankSessionDate = todayKey;
+  for (const id of BANK_GOLD_IDS) {
+    const existing = state.sessionSeries.get(id);
+    state.sessionSeries.set(id, existing ? filterPointsForBeijingDay(existing, todayKey) : []);
+  }
+  if (state.bankKvCache && state.bankKvCache.date !== todayKey) {
+    state.bankKvCache = null;
+  }
+}
+
+async function readBankIntradayFromKv(
+  kv: KVNamespace,
+  todayKey: string,
+  bypassMemoryCache = false,
+): Promise<BankIntradayRecord> {
+  const now = Date.now();
+  if (
+    !bypassMemoryCache &&
+    state.bankKvCache &&
+    state.bankKvCache.date === todayKey &&
+    now - state.bankKvCache.loadedAt < BANK_KV_READ_TTL_MS
+  ) {
+    return state.bankKvCache.record;
+  }
+
+  let record = createEmptyBankIntradayRecord(todayKey);
+  try {
+    const raw = await kv.get(bankKvKey(todayKey));
+    if (raw) {
+      const parsed = normalizeBankIntradayRecord(JSON.parse(raw), todayKey, HISTORY_MAX_POINTS);
+      if (parsed) record = parsed;
+    }
+  } catch {
+    // KV 读取失败或数据损坏时回退为空记录，不影响实时报价
+  }
+
+  state.bankKvCache = { date: todayKey, record, loadedAt: now };
+  return record;
+}
+
+/** 自动清理 KV 中所有非当日的银行积存金历史缓存 key */
+async function cleanupNonTodayBankKv(kv: KVNamespace, todayKey: string): Promise<void> {
+  if (state.lastKvCleanupDate === todayKey) return;
+  const keepKey = bankKvKey(todayKey);
+  try {
+    let cursor: string | undefined;
+    do {
+      const list = await kv.list({ prefix: BANK_KV_PREFIX, cursor });
+      for (const item of list.keys) {
+        if (item.name !== keepKey) {
+          await kv.delete(item.name);
+        }
+      }
+      cursor = list.list_complete ? undefined : (list.cursor as string | undefined);
+    } while (cursor);
+    state.lastKvCleanupDate = todayKey;
+  } catch (error) {
+    console.warn('[Cron] 清理非当日银行积存金缓存失败:', error);
+  }
+}
+
+/** 仅由 Cron 调用：把当日真实银行积存金采样合并写入 KV（无变化则跳过写入，节省免费版额度） */
+async function recordBankIntradayToKv(kv: KVNamespace, snapshot: MarketSnapshot): Promise<void> {
+  const now = Date.now();
+  const todayKey = getBeijingDateKey(now);
+  ensureBankSessionDate(todayKey);
+  await cleanupNonTodayBankKv(kv, todayKey);
+
+  const existing = await readBankIntradayFromKv(kv, todayKey, true);
+  const nextSeries: Record<BankGoldId, HistoryPoint[]> = {
+    zsjcg: existing.series.zsjcg,
+    msjcg: existing.series.msjcg,
+  };
+
+  let changed = false;
+  for (const id of BANK_GOLD_IDS) {
+    const quote = snapshot.quotes.find((item) => item.id === id);
+    const localPoints = state.sessionSeries.get(id) ?? [];
+    const incoming: HistoryPoint[] = [...localPoints];
+    // 只落盘真实、未过期的实时报价，不写入任何估算值
+    if (quote && !quote.stale && !quote.derived) {
+      incoming.push({ t: quote.quoteTime ?? snapshot.fetchedAt, p: quote.price });
+    }
+    const merged = mergeIntradayPoints(existing.series[id], incoming, todayKey, HISTORY_MAX_POINTS);
+    nextSeries[id] = merged;
+    if (hasSeriesChanged(existing.series[id], merged)) {
+      changed = true;
+    }
+    // 同步回写到当前 isolate 内存
+    state.sessionSeries.set(id, merged);
+  }
+
+  if (!changed) return;
+
+  const updated: BankIntradayRecord = {
+    date: todayKey,
+    updatedAt: now,
+    series: nextSeries,
+  };
+  try {
+    await kv.put(bankKvKey(todayKey), JSON.stringify(updated), {
+      expirationTtl: BANK_KV_TTL_SEC,
+    });
+    state.bankKvCache = { date: todayKey, record: updated, loadedAt: now };
+  } catch (error) {
+    console.warn('[Cron] 写入银行积存金当日缓存失败:', error);
+  }
+}
+
+/** 京东金融抓取包装：节流 + 失败指数退避，保护唯一真实数据源 */
+async function fetchBankGoldWithGuard(
+  id: BankGoldId,
+  fetcher: () => Promise<Quote | null>,
+  now: number,
+  forceRefresh: boolean,
+): Promise<{ quote: Quote | null; throttled: boolean }> {
+  if (!forceRefresh && now < state.bankRetryAt[id]) {
+    return { quote: null, throttled: true };
+  }
+  if (!forceRefresh && now - state.bankFetchAt[id] < BANK_GOLD_MIN_REFRESH_MS) {
+    return { quote: null, throttled: true };
+  }
+
+  state.bankFetchAt[id] = now;
+  try {
+    const quote = await fetcher();
+    if (quote) {
+      state.bankFailureCount[id] = 0;
+      state.bankRetryAt[id] = 0;
+      return { quote, throttled: false };
+    }
+  } catch {
+    // 统一落到下方退避计数
+  }
+
+  const failures = state.bankFailureCount[id] + 1;
+  state.bankFailureCount[id] = failures;
+  const backoffMs = Math.min(BANK_GOLD_BACKOFF_BASE_MS * 2 ** (failures - 1), BANK_GOLD_BACKOFF_MAX_MS);
+  state.bankRetryAt[id] = now + backoffMs;
+  return { quote: null, throttled: false };
+}
+
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-async function refreshQuotes(cacheTtlMs = CACHE_TTL_MS): Promise<MarketSnapshot | null> {
+async function refreshQuotes(
+  cacheTtlMs = CACHE_TTL_MS,
+  options: { forceBankRefresh?: boolean } = {},
+): Promise<MarketSnapshot | null> {
   if (state.snapshot && Date.now() - state.fetchedAt < cacheTtlMs) return state.snapshot;
 
   // 刷新 Promise 仅属于当前请求，不能放入全局 state 供其他请求复用
   return (async (): Promise<MarketSnapshot | null> => {
     const previous = state.snapshot;
+    const nowStart = Date.now();
+    const forceBankRefresh = options.forceBankRefresh === true;
 
     // 并行发起所有上游请求——最大化网络等待重叠
     const sinaP = fetchSinaSnapshot().catch(() => null);
@@ -142,13 +341,13 @@ async function refreshQuotes(cacheTtlMs = CACHE_TTL_MS): Promise<MarketSnapshot 
       eastmoneyP ??= fetchEastmoneyQuotes(INSTRUMENT_IDS.filter(hasEastmoneyQuote)).catch(() => []);
       return eastmoneyP;
     };
-    const zheshangP = fetchZheshangGoldQuote().catch(() => null);
-    const minshengP = fetchMinshengGoldQuote().catch(() => null);
+    const zheshangP = fetchBankGoldWithGuard('zsjcg', fetchZheshangGoldQuote, nowStart, forceBankRefresh);
+    const minshengP = fetchBankGoldWithGuard('msjcg', fetchMinshengGoldQuote, nowStart, forceBankRefresh);
     const goldApiP = fetchGoldSpotUsd().catch(() => null);
     const usdcnyP = fetchUsdCny().catch(() => null);
 
     // 主数据源已覆盖全部品种时无需等待备用源，避免被最慢的兜底请求拖住
-    const [sina, zheshangQuote, minshengQuote] = await Promise.all([sinaP, zheshangP, minshengP]);
+    const [sina, zheshangRes, minshengRes] = await Promise.all([sinaP, zheshangP, minshengP]);
 
     const quotes = new Map<InstrumentId, Quote>();
     let usdcny: number | null = sina?.usdcny ?? null;
@@ -156,8 +355,19 @@ async function refreshQuotes(cacheTtlMs = CACHE_TTL_MS): Promise<MarketSnapshot 
     if (sina) {
       for (const q of sina.quotes) quotes.set(q.id, q);
     }
-    if (zheshangQuote) quotes.set(zheshangQuote.id, zheshangQuote);
-    if (minshengQuote) quotes.set(minshengQuote.id, minshengQuote);
+    if (zheshangRes.quote) {
+      quotes.set(zheshangRes.quote.id, zheshangRes.quote);
+    } else if (zheshangRes.throttled) {
+      // 节流窗口内沿用上一轮报价，不额外打 stale（超过 QUOTE_STALE_MS 仍会按正常逻辑标延迟）
+      const previousZsjcg = previous?.quotes.find((q) => q.id === 'zsjcg');
+      if (previousZsjcg) quotes.set('zsjcg', previousZsjcg);
+    }
+    if (minshengRes.quote) {
+      quotes.set(minshengRes.quote.id, minshengRes.quote);
+    } else if (minshengRes.throttled) {
+      const previousMsjcg = previous?.quotes.find((q) => q.id === 'msjcg');
+      if (previousMsjcg) quotes.set('msjcg', previousMsjcg);
+    }
 
     // 新浪偶发停更时也要取备用源，否则该品种会被长期标记为延迟
     const nowForFresh = Date.now();
@@ -233,10 +443,23 @@ async function refreshQuotes(cacheTtlMs = CACHE_TTL_MS): Promise<MarketSnapshot 
       return now - quote.quoteTime > QUOTE_STALE_MS ? { ...quote, stale: true } : quote;
     });
 
-    // 累积会话采样：没有第三方分时接口的品种（如浙商积存金）以及
-    // 东财分时接口失败时的兜底，都依赖这里积累的走势点
+    // 累积会话采样：银行积存金严格按北京时间当日过滤（跨日自动清理），
+    // 持久化交由 Cron 写入 KV，避免多节点 Edge Cache 互相覆盖
+    const todayKey = getBeijingDateKey(now);
+    ensureBankSessionDate(todayKey);
     for (const quote of annotatedQuotes) {
       if (hasEastmoneyQuote(quote.id)) continue;
+      if (isBankGoldId(quote.id)) {
+        if (quote.stale || quote.derived) continue;
+        const merged = mergeIntradayPoints(
+          state.sessionSeries.get(quote.id) ?? [],
+          [{ t: quote.quoteTime ?? now, p: quote.price }],
+          todayKey,
+          HISTORY_MAX_POINTS,
+        );
+        state.sessionSeries.set(quote.id, merged);
+        continue;
+      }
       const points = appendSample(
         state.sessionSeries.get(quote.id) ?? [],
         { t: quote.quoteTime ?? now, p: quote.price },
@@ -270,7 +493,30 @@ async function refreshQuotes(cacheTtlMs = CACHE_TTL_MS): Promise<MarketSnapshot 
   })();
 }
 
-async function getHistory(id: InstrumentId, prevClose: number | null) {
+async function getHistory(id: InstrumentId, prevClose: number | null, env: Env) {
+  // 银行积存金无第三方分时接口：直接合并 KV 当日基线与本 isolate 实时采样（只保留当日真实点）
+  if (isBankGoldId(id)) {
+    const now = Date.now();
+    const todayKey = getBeijingDateKey(now);
+    ensureBankSessionDate(todayKey);
+    const kvRecord = await readBankIntradayFromKv(env.PUSH_KV, todayKey);
+    const points = mergeIntradayPoints(
+      kvRecord.series[id],
+      state.sessionSeries.get(id) ?? [],
+      todayKey,
+      HISTORY_MAX_POINTS,
+    );
+    state.sessionSeries.set(id, points);
+    return {
+      id,
+      prevClose,
+      points,
+      source: 'session' as const,
+      fetchedAt: Math.max(kvRecord.updatedAt, state.fetchedAt || now),
+      stale: points.length === 0,
+    };
+  }
+
   const cached = state.historyCache.get(id);
   if (cached && Date.now() - cached.fetchedAt < HISTORY_TTL_MS) {
     return {
@@ -418,12 +664,14 @@ async function handlePushSubscribe(
   if (existingRaw) {
     try {
       const existing = JSON.parse(existingRaw) as PushSubscriptionRecord;
+      const nextTargets = normalizeTargets(targets);
       record = {
         ...existing,
         endpoint,
         p256dh,
         auth,
-        targets: normalizeTargets(targets),
+        targets: nextTargets,
+        runtime: reconcileRuntimeOnTargetChange(existing.targets, nextTargets, existing.runtime),
         updatedAt: Date.now(),
       };
     } catch {
@@ -476,16 +724,36 @@ async function handlePushUpdate(
   if (!raw) return json({ error: '订阅不存在，请先 subscribe' }, 404);
 
   const record: PushSubscriptionRecord = JSON.parse(raw) as PushSubscriptionRecord;
-  record.targets = normalizeTargets(targets);
+  const prevTargets = record.targets;
+  const nextTargets = normalizeTargets(targets);
+  record.targets = nextTargets;
+  record.runtime = reconcileRuntimeOnTargetChange(prevTargets, nextTargets, record.runtime);
   record.updatedAt = Date.now();
-
-  // 当用户把所有品种都禁用时，重置 runtime 避免残留状态
-  if (Object.values(record.targets).every((t) => !t.enabled)) {
-    record.runtime = createDefaultRuntime();
-  }
 
   await env.PUSH_KV.put(key, JSON.stringify(record));
   return json({ ok: true });
+}
+
+/** 单品种提醒价或开关变化时重置该品种的 runtime，避免改价后沿用旧的已触发状态导致漏推 */
+function reconcileRuntimeOnTargetChange(
+  prevTargets: PushTargets | undefined,
+  nextTargets: PushTargets,
+  prevRuntime: PushSubscriptionRecord['runtime'] | undefined,
+): PushSubscriptionRecord['runtime'] {
+  const nextRuntime = createDefaultRuntime();
+  for (const id of INSTRUMENT_IDS) {
+    const prev = prevTargets?.[id];
+    const next = nextTargets[id];
+    const unchanged =
+      prev !== undefined &&
+      prev.low === next.low &&
+      prev.high === next.high &&
+      prev.enabled === next.enabled;
+    if (unchanged && next.enabled && prevRuntime?.[id]) {
+      nextRuntime[id] = prevRuntime[id];
+    }
+  }
+  return nextRuntime;
 }
 
 async function handlePushUnsubscribe(env: Env, request: Request): Promise<Response> {
@@ -533,14 +801,17 @@ interface CronEnv extends Env {} // Cron handler 共享相同的 env
 
 async function runPushCron(env: CronEnv): Promise<void> {
   try {
-    // 1. 拉行情快照（Cron Worker 有弹性 CPU 不限 10ms）
-    const snapshot = await refreshQuotes(CRON_CACHE_TTL_MS);
+    // 1. 拉行情快照（Cron 每 3 分钟执行一次，强制刷新银行积存金以保证当日分时连续）
+    const snapshot = await refreshQuotes(CRON_CACHE_TTL_MS, { forceBankRefresh: true });
     if (!snapshot) {
       console.warn('[Cron] 行情不可用，跳过本轮');
       return;
     }
 
-    // 2. 遍历所有订阅者
+    // 2. 持久化银行积存金当日真实采样到 KV，并自动清理非当日缓存（无推送订阅者时也照常执行）
+    await recordBankIntradayToKv(env.PUSH_KV, snapshot);
+
+    // 3. 遍历所有订阅者
     const subscriptions = await listAllSubscriptions(env.PUSH_KV);
     if (subscriptions.length === 0) {
       console.warn('[Cron] 无订阅者，跳过本轮');
@@ -664,7 +935,7 @@ export default {
             return json({ error: '未知的行情代码' }, 400);
           }
           const quote = state.snapshot?.quotes.find((item) => item.id === id);
-          return json(await getHistory(id as InstrumentId, quote?.prevClose ?? null));
+          return json(await getHistory(id as InstrumentId, quote?.prevClose ?? null, env));
         }
 
         if (url.pathname === '/api/health') {

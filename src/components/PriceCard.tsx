@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import type { InstrumentMeta } from '../../shared/instruments';
 import type { HistoryPoint, MarketSession, Quote } from '../../shared/types';
 import { useAnimatedNumber } from '../hooks/useAnimatedNumber';
+import { normalizeRange, positionState, type TargetRange } from '../lib/alerts';
 import {
   formatPercent,
   formatPrice,
+  formatRangeLabel,
   formatShortTime,
   formatSigned,
   splitPrice,
@@ -17,6 +19,7 @@ interface PriceCardProps {
   quote: Quote | undefined;
   session: MarketSession | undefined;
   points: readonly HistoryPoint[];
+  target: TargetRange;
   active: boolean;
   onSelect: () => void;
 }
@@ -42,12 +45,27 @@ export function PriceCard({
   quote,
   session,
   points,
+  target,
   active,
   onSelect,
 }: PriceCardProps) {
   const animated = useAnimatedNumber(quote?.price ?? null);
   const flash = usePriceFlash(quote?.price ?? null);
   const { int, frac } = splitPrice(animated, meta.decimals);
+  const bounds = target.enabled ? normalizeRange(target) : null;
+  const alertState =
+    bounds && quote?.price !== undefined ? positionState(bounds, quote.price) : 'unset';
+  const alertTagLabel =
+    alertState === 'below'
+      ? '已跌破'
+      : alertState === 'above'
+        ? '已涨破'
+        : alertState === 'watching'
+          ? '提醒中'
+          : null;
+  const alertTagTitle = bounds
+    ? `提醒条件：${formatRangeLabel(bounds.low, bounds.high, meta.decimals)}`
+    : undefined;
   const changeLabel =
     quote?.change !== null && quote?.change !== undefined
       ? `，${formatSigned(quote.change, meta.decimals)}，${formatPercent(quote.changePct)}`
@@ -80,6 +98,14 @@ export function PriceCard({
           <span className="market-card__symbol">{meta.symbol}</span>
         </span>
         <span className="market-card__tags">
+          {alertTagLabel && (
+            <span
+              className={`tag ${alertState === 'watching' ? 'tag--accent' : 'tag--warn'}`}
+              title={alertTagTitle}
+            >
+              {alertTagLabel}
+            </span>
+          )}
           {quote?.derived && <span className="tag tag--accent">参考换算</span>}
           {closed && (
             <span className="tag tag--muted" title={session?.detail}>

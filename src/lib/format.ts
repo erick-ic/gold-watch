@@ -93,9 +93,11 @@ export function formatRangeLabel(
   high: number | null,
   decimals = 2,
 ): string {
-  if (low !== null && high !== null) return `${formatPrice(low, decimals)} – ${formatPrice(high, decimals)}`;
-  if (high !== null) return `≤ ${formatPrice(high, decimals)}`;
-  if (low !== null) return `≥ ${formatPrice(low, decimals)}`;
+  if (low !== null && high !== null) {
+    return `≤ ${formatPrice(low, decimals)} 或 ≥ ${formatPrice(high, decimals)}`;
+  }
+  if (low !== null) return `≤ ${formatPrice(low, decimals)}`;
+  if (high !== null) return `≥ ${formatPrice(high, decimals)}`;
   return '未设置';
 }
 

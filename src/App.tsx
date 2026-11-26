@@ -18,11 +18,13 @@ import { DataErrorPanel, Toasts, type ToastItem } from './components/Toasts';
 import { useMarketData } from './hooks/useMarketData';
 import {
   ALERT_COOLDOWN_MS,
-  isInRange,
+  isTriggered,
+  matchTriggerSide,
   normalizeRange,
   shouldTrigger,
   type TargetBounds,
   type TargetRange,
+  type TriggerSide,
 } from './lib/alerts';
 import { formatBytes, formatPrice, formatRangeLabel, formatTime, uid } from './lib/format';
 import { currentPermission, requestPermission, showAlertNotification } from './lib/notify';
@@ -99,7 +101,7 @@ export default function App() {
   }, []);
 
   const pushAlert = useCallback(
-    (quote: Quote, bounds: TargetBounds) => {
+    (quote: Quote, bounds: TargetBounds, side: TriggerSide) => {
       const meta = INSTRUMENT_MAP[quote.id];
       const entry: AlertLogEntry = {
         id: uid(),
@@ -115,12 +117,19 @@ export default function App() {
         return next;
       });
 
-      const range = formatRangeLabel(bounds.low, bounds.high, meta.decimals);
+      const condition =
+        side === 'below' && bounds.low !== null
+          ? `≤ ${formatPrice(bounds.low, meta.decimals)}`
+          : side === 'above' && bounds.high !== null
+            ? `≥ ${formatPrice(bounds.high, meta.decimals)}`
+            : formatRangeLabel(bounds.low, bounds.high, meta.decimals);
+      const toastTitle = side === 'below' ? `${meta.name}跌破提醒价` : `${meta.name}涨破提醒价`;
+      const notifyTitle = side === 'below' ? '金价跌破提醒价' : '金价涨破提醒价';
       if (settings.pageNotifications) {
         pushToast({
           kind: 'alert',
-          title: `${meta.name}进入目标区间`,
-          detail: `现价 ${formatPrice(quote.price, meta.decimals)} ${meta.unitLabel} · 目标 ${range}`,
+          title: toastTitle,
+          detail: `现价 ${formatPrice(quote.price, meta.decimals)} ${meta.unitLabel} · 条件 ${condition}`,
         });
       }
 
@@ -133,8 +142,8 @@ export default function App() {
         if (settings.notifications && permission === 'granted') {
           // 与 Web Push 走同一条展示链路，且共用 tag，避免两条通道各弹一次
           void showAlertNotification(
-            '金价到达目标区间',
-            `${meta.name} ${formatPrice(quote.price, meta.decimals)} ${meta.unitLabel}，目标 ${range}。`,
+            notifyTitle,
+            `${meta.name} ${formatPrice(quote.price, meta.decimals)} ${meta.unitLabel}，条件 ${condition}。`,
             alertTag(quote.id),
           );
         }
@@ -276,21 +285,22 @@ export default function App() {
       if (session.phase !== 'open' || quote.stale) continue;
 
       const runtime = runtimeRef.current[quote.id] ?? { zone: 'outside', lastTriggeredAt: 0 };
-      const inside = isInRange(bounds, quote.price);
+      const hitSide = matchTriggerSide(bounds, quote.price);
+      const triggered = hitSide !== null;
       const trigger = shouldTrigger({
         bounds,
         price: quote.price,
-        wasInside: runtime.zone === 'inside',
+        wasTriggered: runtime.zone === 'inside',
         lastTriggeredAt: runtime.lastTriggeredAt,
         now,
         cooldownMs: ALERT_COOLDOWN_MS,
       });
-      if (trigger) {
+      if (trigger && hitSide) {
         runtime.lastTriggeredAt = now;
         dirty = true;
-        pushAlert(quote, bounds);
+        pushAlert(quote, bounds, hitSide);
       }
-      const zone = inside ? 'inside' : 'outside';
+      const zone = triggered ? 'inside' : 'outside';
       if (runtime.zone !== zone) {
         runtime.zone = zone;
         dirty = true;
@@ -310,9 +320,9 @@ export default function App() {
       });
       const bounds = normalizeRange(next);
       const quote = market.quotesById[id];
-      const inside = bounds && quote ? isInRange(bounds, quote.price) : false;
+      const triggered = bounds && quote ? isTriggered(bounds, quote.price) : false;
       runtimeRef.current[id] = {
-        zone: inside ? 'inside' : 'outside',
+        zone: triggered ? 'inside' : 'outside',
         lastTriggeredAt: 0,
       };
       saveRuntime(runtimeRef.current);
@@ -371,8 +381,8 @@ export default function App() {
         kind: 'alert',
         title: `${meta.name}提醒测试`,
         detail: range
-          ? `当前 ${priceText} ${meta.unitLabel} · 目标 ${range}`
-          : `当前 ${priceText} ${meta.unitLabel}，设置目标区间后将自动提醒。`,
+          ? `当前 ${priceText} ${meta.unitLabel} · 条件 ${range}`
+          : `当前 ${priceText} ${meta.unitLabel}，设置提醒价后将自动提醒。`,
       });
     }
 
@@ -404,8 +414,8 @@ export default function App() {
     }
 
     const shown = await showAlertNotification(
-      '金价到达目标区间（测试）',
-      `${meta.name} ${priceText} ${meta.unitLabel}${range ? `，目标 ${range}` : ''}。`,
+      '金价到价提醒（测试）',
+      `${meta.name} ${priceText} ${meta.unitLabel}${range ? `，条件 ${range}` : ''}。`,
       `goldwatch-test-${selectedId}-${Date.now()}`,
     );
     if (!shown) {
@@ -482,7 +492,7 @@ export default function App() {
           <section className="intro">
             <div>
               <h1>黄金市场</h1>
-              <p>追踪伦敦金、上金所与银行积存金报价，自定义目标区间，到价即刻提醒。</p>
+              <p>追踪伦敦金、上金所与银行积存金报价，自定义跌破/涨破提醒价，到价即刻提醒。</p>
             </div>
             <div className="intro-meta" aria-label="行情概览">
               <LiveClock className="intro-clock" />
@@ -527,6 +537,7 @@ export default function App() {
                     quote={market.quotesById[instrument.id]}
                     session={snapshot.sessions[instrument.id]}
                     points={market.history[instrument.id]}
+                    target={targets[instrument.id]}
                     active={selectedId === instrument.id}
                     onSelect={() => selectInstrument(instrument.id)}
                   />
@@ -570,6 +581,10 @@ export default function App() {
               <div>
                 <dt>浙商积存金</dt>
                 <dd>工作日 24 小时 · 每日 23:50–00:10 清算</dd>
+              </div>
+              <div>
+                <dt>民生积存金</dt>
+                <dd>工作日 00:00–02:00 · 09:10–23:59</dd>
               </div>
               <div>
                 <dt>伦敦金</dt>

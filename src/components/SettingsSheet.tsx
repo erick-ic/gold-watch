@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { hasRemoteApi } from '../lib/api';
 import { formatBytes } from '../lib/format';
 import type { ColorMode, GlassMode, Settings, ThemeMode } from '../lib/storage';
 import { CloseIcon } from './Icons';
@@ -248,9 +249,11 @@ export function SettingsSheet({
             <div className="setting-row">
               <div className="setting-copy">
                 <span className="setting-label">刷新频率</span>
-                <span className="setting-desc">服务端轮询并通过 SSE 实时推送</span>
+                <span className="setting-desc">
+                  {hasRemoteApi() ? '客户端定时轮询云端行情接口' : '服务端轮询并通过 SSE 实时推送'}
+                </span>
               </div>
-              <span className="setting-value">2 秒</span>
+              <span className="setting-value">{hasRemoteApi() ? '5 秒' : '2 秒'}</span>
             </div>
             <div className="setting-row">
               <div className="setting-copy">

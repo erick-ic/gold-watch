@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { INSTRUMENT_IDS, type InstrumentId } from '../../shared/instruments';
+import {
+  getBeijingDateKey,
+  isBankGoldId,
+  mergeIntradayPoints,
+} from '../../shared/intraday';
 import type { HistoryPoint, HistoryResponse, MarketSnapshot, Quote } from '../../shared/types';
 import {
   ApiRequestError,
@@ -10,6 +15,7 @@ import {
   type ApiErrorInfo,
 } from '../lib/api';
 import { mergePoints } from '../lib/history';
+import { loadBankIntradayCache, saveBankIntradayCache } from '../lib/storage';
 
 export type ConnectionState = 'connecting' | 'live' | 'retrying';
 
@@ -26,10 +32,13 @@ export interface MarketData {
   refresh: () => Promise<void>;
 }
 
-function emptyHistory(): Record<InstrumentId, HistoryPoint[]> {
+const BANK_INTRADAY_MAX_POINTS = 900;
+
+function initialHistory(): Record<InstrumentId, HistoryPoint[]> {
+  const bankCached = loadBankIntradayCache();
   return INSTRUMENT_IDS.reduce(
     (acc, id) => {
-      acc[id] = [];
+      acc[id] = isBankGoldId(id) ? bankCached[id] : [];
       return acc;
     },
     {} as Record<InstrumentId, HistoryPoint[]>,
@@ -38,7 +47,7 @@ function emptyHistory(): Record<InstrumentId, HistoryPoint[]> {
 
 export function useMarketData(): MarketData {
   const [snapshot, setSnapshot] = useState<MarketSnapshot | null>(null);
-  const [history, setHistory] = useState<Record<InstrumentId, HistoryPoint[]>>(emptyHistory);
+  const [history, setHistory] = useState<Record<InstrumentId, HistoryPoint[]>>(initialHistory);
   const [connection, setConnection] = useState<ConnectionState>('connecting');
   const [error, setError] = useState<ApiErrorInfo | null>(null);
   const [retryKey, setRetryKey] = useState(0);
@@ -72,9 +81,26 @@ export function useMarketData(): MarketData {
       setError(null);
       setHistory((prev) => {
         const next = { ...prev };
+        const now = Date.now();
+        const todayKey = getBeijingDateKey(now);
+        let bankUpdated = false;
         for (const quote of incoming.quotes) {
           const point = { t: quote.quoteTime ?? incoming.fetchedAt, p: quote.price };
-          next[quote.id] = mergePoints(prev[quote.id] ?? [], [point]);
+          if (isBankGoldId(quote.id)) {
+            if (quote.stale || quote.derived) continue;
+            next[quote.id] = mergeIntradayPoints(
+              prev[quote.id] ?? [],
+              [point],
+              todayKey,
+              BANK_INTRADAY_MAX_POINTS,
+            );
+            bankUpdated = true;
+          } else {
+            next[quote.id] = mergePoints(prev[quote.id] ?? [], [point]);
+          }
+        }
+        if (bankUpdated) {
+          saveBankIntradayCache({ zsjcg: next.zsjcg ?? [], msjcg: next.msjcg ?? [] }, now);
         }
         return next;
       });
@@ -131,7 +157,22 @@ export function useMarketData(): MarketData {
           return;
         }
         historyStale.set(id, data.stale === true);
-        setHistory((prev) => ({ ...prev, [id]: mergePoints(prev[id] ?? [], data.points) }));
+        setHistory((prev) => {
+          if (isBankGoldId(id)) {
+            const now = Date.now();
+            const todayKey = getBeijingDateKey(now);
+            const merged = mergeIntradayPoints(
+              prev[id] ?? [],
+              data.points,
+              todayKey,
+              BANK_INTRADAY_MAX_POINTS,
+            );
+            const next = { ...prev, [id]: merged };
+            saveBankIntradayCache({ zsjcg: next.zsjcg ?? [], msjcg: next.msjcg ?? [] }, now);
+            return next;
+          }
+          return { ...prev, [id]: mergePoints(prev[id] ?? [], data.points) };
+        });
       } catch {
         historyStale.set(id, true);
         // 分时历史缺失时保留会话内采样数据

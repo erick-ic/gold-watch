@@ -21,6 +21,12 @@ interface TargetPanelProps {
   onTest: () => void;
 }
 
+const PRESET_OFFSETS = [
+  { label: '±0.5%', factor: 0.005 },
+  { label: '±1%', factor: 0.01 },
+  { label: '±2%', factor: 0.02 },
+] as const;
+
 export function TargetPanel({
   meta,
   quote,
@@ -45,6 +51,13 @@ export function TargetPanel({
   const price = quote?.price ?? null;
   const state = bounds && price !== null ? positionState(bounds, price) : 'unset';
 
+  // 实时解析当前草稿，给用户一句自然语言确认，避免填反
+  const draftParsed = parseBounds(lowDraft, highDraft);
+  const previewBounds =
+    draftParsed.ok && (draftParsed.low !== null || draftParsed.high !== null)
+      ? { low: draftParsed.low, high: draftParsed.high }
+      : null;
+
   function commit(): void {
     const parsed = parseBounds(lowDraft, highDraft);
     if (!parsed.ok) {
@@ -66,9 +79,8 @@ export function TargetPanel({
     setError(null);
   }
 
-  function fillAroundPrice(): void {
+  function fillAroundPrice(factor: number): void {
     if (price === null) return;
-    const factor = 0.01;
     const low = roundTo(price * (1 - factor), meta.decimals);
     const high = roundTo(price * (1 + factor), meta.decimals);
     setLowDraft(low.toFixed(meta.decimals));
@@ -91,7 +103,7 @@ export function TargetPanel({
       return;
     }
     if (parsed.low === null && parsed.high === null) {
-      setError('请先填写目标区间');
+      setError('请至少填写一个提醒价');
       return;
     }
     setError(null);
@@ -100,35 +112,54 @@ export function TargetPanel({
 
   const currencySymbol = meta.currency === 'USD' ? '$' : '¥';
   const pillLabel =
-    state === 'inside' ? '区间内' : state === 'above' ? '高于上限' : state === 'below' ? '低于下限' : '未设置';
+    state === 'watching'
+      ? '监控中'
+      : state === 'below'
+        ? '已跌破'
+        : state === 'above'
+          ? '已涨破'
+          : '未设置';
 
-  let statusTitle = '尚未设置目标区间';
-  let statusDetail = '填写下限或上限后即可开启提醒。';
+  let statusTitle = '尚未设置提醒价';
+  let statusDetail = '填写「跌到以下」或「涨到以上」后即可开启提醒。';
   if (price === null) {
     statusTitle = '等待行情数据';
     statusDetail = '行情连接成功后自动开始监测。';
-  } else if (state === 'inside' && bounds) {
-    statusTitle = '价格位于目标区间';
-    statusDetail = target.enabled
-      ? '已在区间内；离开后再次进入会提醒，或点击「重新开始监控」立即重新判断。'
-      : '开启提醒后，价格再次进入该区间时将提示。';
-  } else if (state === 'above' && bounds && bounds.high !== null) {
-    const diff = price - bounds.high;
-    statusTitle = '价格高于目标上限';
-    statusDetail = `现价 ${formatPrice(price, meta.decimals)}，距上限 ${formatSigned(diff, meta.decimals)}（${formatPercent((diff / bounds.high) * 100)}）`;
+  } else if (state === 'watching' && bounds) {
+    statusTitle = '价格在正常范围内';
+    const parts: string[] = [];
+    if (bounds.low !== null) {
+      const diff = bounds.low - price;
+      parts.push(
+        `距跌破 ${formatPrice(bounds.low, meta.decimals)} 还差 ${formatSigned(diff, meta.decimals)}（${formatPercent((diff / price) * 100)}）`,
+      );
+    }
+    if (bounds.high !== null) {
+      const diff = bounds.high - price;
+      parts.push(
+        `距涨破 ${formatPrice(bounds.high, meta.decimals)} 还差 ${formatSigned(diff, meta.decimals)}（${formatPercent((diff / price) * 100)}）`,
+      );
+    }
+    statusDetail = parts.join(' · ');
   } else if (state === 'below' && bounds && bounds.low !== null) {
-    const diff = bounds.low - price;
-    statusTitle = '价格低于目标下限';
-    statusDetail = `现价 ${formatPrice(price, meta.decimals)}，距下限 ${formatSigned(diff, meta.decimals)}（${formatPercent((diff / bounds.low) * 100)}）`;
+    statusTitle = '已触达跌破提醒价';
+    statusDetail = target.enabled
+      ? `现价 ${formatPrice(price, meta.decimals)} ≤ ${formatPrice(bounds.low, meta.decimals)}；回升后再次跌破会提醒，或点击「重新开始监控」立即重新判断。`
+      : `现价已 ≤ ${formatPrice(bounds.low, meta.decimals)}，开启提醒后再次跌破时将提示。`;
+  } else if (state === 'above' && bounds && bounds.high !== null) {
+    statusTitle = '已触达涨破提醒价';
+    statusDetail = target.enabled
+      ? `现价 ${formatPrice(price, meta.decimals)} ≥ ${formatPrice(bounds.high, meta.decimals)}；回落后再次涨破会提醒，或点击「重新开始监控」立即重新判断。`
+      : `现价已 ≥ ${formatPrice(bounds.high, meta.decimals)}，开启提醒后再次涨破时将提示。`;
   }
 
   const switchHint = target.enabled
     ? bounds
-      ? `正在监测 ${formatRangeLabel(bounds.low, bounds.high, meta.decimals)}`
-      : '正在监测该区间'
+      ? `条件：${formatRangeLabel(bounds.low, bounds.high, meta.decimals)}`
+      : '正在监测'
     : hasBounds
-      ? '区间已保存，开启后开始监测'
-      : '请先填写目标区间';
+      ? '提醒价已保存，开启后开始监测'
+      : '请先填写提醒价';
 
   return (
     <section className="panel target-panel" aria-labelledby="target-title">
@@ -145,7 +176,7 @@ export function TargetPanel({
       </header>
 
       <p className="panel-hint">
-        价格进入目标区间时提示，同一区间 1 分钟内不重复提醒；休市或行情延迟时不提醒。
+        跌破左侧价格或涨破右侧价格时触发提醒，同一条件 1 分钟内不重复提醒；休市或行情延迟时不提醒。
       </p>
 
       {session && session.phase !== 'open' && (
@@ -159,7 +190,7 @@ export function TargetPanel({
 
       <div className="target-fields">
         <label className="target-field">
-          <span className="target-label">目标下限</span>
+          <span className="target-label">跌到以下提醒（≤）</span>
           <span className="field">
             <span className="field-prefix" aria-hidden="true">
               {currencySymbol}
@@ -172,7 +203,7 @@ export function TargetPanel({
               enterKeyHint="done"
               placeholder="不限制"
               value={lowDraft}
-              aria-label={`${meta.name}目标下限，单位${meta.unitLabel}`}
+              aria-label={`${meta.name}跌到以下提醒价，单位${meta.unitLabel}`}
               onChange={(event) => {
                 setLowDraft(event.target.value);
                 setError(null);
@@ -192,7 +223,7 @@ export function TargetPanel({
         </label>
 
         <label className="target-field">
-          <span className="target-label">目标上限</span>
+          <span className="target-label">涨到以上提醒（≥）</span>
           <span className="field">
             <span className="field-prefix" aria-hidden="true">
               {currencySymbol}
@@ -205,7 +236,7 @@ export function TargetPanel({
               enterKeyHint="done"
               placeholder="不限制"
               value={highDraft}
-              aria-label={`${meta.name}目标上限，单位${meta.unitLabel}`}
+              aria-label={`${meta.name}涨到以上提醒价，单位${meta.unitLabel}`}
               onChange={(event) => {
                 setHighDraft(event.target.value);
                 setError(null);
@@ -229,14 +260,26 @@ export function TargetPanel({
         <p className="field-message field-message--error" role="alert">
           {error}
         </p>
+      ) : previewBounds ? (
+        <p className="field-message">
+          现价 {formatRangeLabel(previewBounds.low, previewBounds.high, meta.decimals)} 时提醒，按回车或移出保存。
+        </p>
       ) : (
-        <p className="field-message">留空表示不限制该方向，按回车或移出输入框保存。</p>
+        <p className="field-message">可只填一边或两边都填，留空表示不监控该方向。</p>
       )}
 
       <div className="target-tools">
-        <button type="button" className="text-button" onClick={fillAroundPrice} disabled={price === null}>
-          以现价 ±1%
-        </button>
+        {PRESET_OFFSETS.map((preset) => (
+          <button
+            key={preset.label}
+            type="button"
+            className="text-button"
+            onClick={() => fillAroundPrice(preset.factor)}
+            disabled={price === null}
+          >
+            现价 {preset.label}
+          </button>
+        ))}
         <button
           type="button"
           className="text-button text-button--muted"
@@ -275,7 +318,7 @@ export function TargetPanel({
           type="button"
           className="button button--primary"
           onClick={startMonitoring}
-          title="清除上一周期的提醒状态，按当前输入区间和现价重新开始监控"
+          title="清除上一周期的提醒状态，按当前提醒价和现价重新开始监控"
         >
           <RefreshIcon size={16} />
           {target.enabled ? '重新开始监控' : '开始监控'}
@@ -286,7 +329,7 @@ export function TargetPanel({
         </button>
       </div>
       <p className="target-start-note">
-        开始监控会清除上一周期状态；交易时段内若现价已在区间，会立即提醒一次。
+        开始监控会清除上一周期状态；交易时段内若现价已触达提醒价，会立即提醒一次。
       </p>
     </section>
   );

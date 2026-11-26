@@ -1,4 +1,13 @@
 import { INSTRUMENT_IDS, type InstrumentId } from '../../shared/instruments';
+import {
+  createEmptyBankIntradayRecord,
+  filterPointsForBeijingDay,
+  getBeijingDateKey,
+  normalizeBankIntradayRecord,
+  type BankGoldId,
+  type BankIntradayRecord,
+} from '../../shared/intraday';
+import type { HistoryPoint } from '../../shared/types';
 import type { TargetRange } from './alerts';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
@@ -34,6 +43,8 @@ const TARGETS_KEY = 'goldwatch.targets.v1';
 const RUNTIME_KEY = 'goldwatch.alertstate.v1';
 const LOG_KEY = 'goldwatch.alertlog.v1';
 const SELECTED_KEY = 'goldwatch.selected.v1';
+const BANK_INTRADAY_KEY = 'goldwatch.intraday.bank.v1';
+const BANK_INTRADAY_MAX_POINTS = 900;
 
 const DEFAULT_SETTINGS: Settings = {
   theme: 'dark',
@@ -185,6 +196,47 @@ export function saveSelectedInstrument(id: InstrumentId): void {
   } catch {
     // 忽略存储不可用
   }
+}
+
+/** 读取浏览器本地保存的当日银行积存金分时；非当日或损坏数据时自动清理 */
+export function loadBankIntradayCache(now = Date.now()): Record<BankGoldId, HistoryPoint[]> {
+  const todayKey = getBeijingDateKey(now);
+  const raw = readJson<unknown>(BANK_INTRADAY_KEY);
+  if (!raw) return createEmptyBankIntradayRecord(todayKey).series;
+  const parsed = normalizeBankIntradayRecord(raw, todayKey, BANK_INTRADAY_MAX_POINTS);
+  if (!parsed) {
+    try {
+      localStorage.removeItem(BANK_INTRADAY_KEY);
+    } catch {
+      // 忽略存储不可用
+    }
+    return createEmptyBankIntradayRecord(todayKey).series;
+  }
+  return parsed.series;
+}
+
+/** 保存北京时间当日的银行积存金分时到浏览器本地，自动剔除非当日数据 */
+export function saveBankIntradayCache(
+  series: Record<BankGoldId, readonly HistoryPoint[]>,
+  now = Date.now(),
+): void {
+  const todayKey = getBeijingDateKey(now);
+  const zsjcg = filterPointsForBeijingDay(series.zsjcg, todayKey).slice(-BANK_INTRADAY_MAX_POINTS);
+  const msjcg = filterPointsForBeijingDay(series.msjcg, todayKey).slice(-BANK_INTRADAY_MAX_POINTS);
+  if (zsjcg.length === 0 && msjcg.length === 0) {
+    try {
+      localStorage.removeItem(BANK_INTRADAY_KEY);
+    } catch {
+      // 忽略存储不可用
+    }
+    return;
+  }
+  const record: BankIntradayRecord = {
+    date: todayKey,
+    updatedAt: now,
+    series: { zsjcg, msjcg },
+  };
+  writeJson(BANK_INTRADAY_KEY, record);
 }
 
 function readJson<T>(key: string): T | null {

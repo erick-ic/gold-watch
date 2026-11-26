@@ -9,28 +9,44 @@ export function formatPushNotification(
   instrument: InstrumentId,
   price: number,
   bounds: { low: number | null; high: number | null },
+  side?: 'below' | 'above',
 ): { title: string; body: string; tag: string } {
   const meta = INSTRUMENT_MAP[instrument];
   const decimals = meta.decimals;
 
   const priceStr = price.toFixed(decimals);
-  const rangeStr = formatBounds(bounds, decimals);
+  const hitSide =
+    side ??
+    (bounds.low !== null && price <= bounds.low
+      ? 'below'
+      : bounds.high !== null && price >= bounds.high
+        ? 'above'
+        : undefined);
+  const conditionStr = formatCondition(bounds, decimals, hitSide);
 
-  const title = '金价到达目标区间';
-  const body = `${meta.name} ${priceStr} ${meta.unitLabel}，目标 ${rangeStr}`;
+  const title =
+    hitSide === 'below'
+      ? '金价跌破提醒价'
+      : hitSide === 'above'
+        ? '金价涨破提醒价'
+        : '金价触发到价提醒';
+  const body = `${meta.name} ${priceStr} ${meta.unitLabel}，条件 ${conditionStr}`;
   const tag = alertTag(instrument);
 
   return { title, body, tag };
 }
 
-function formatBounds(
+function formatCondition(
   bounds: { low: number | null; high: number | null },
   decimals: number,
+  hitSide?: 'below' | 'above',
 ): string {
+  if (hitSide === 'below' && bounds.low !== null) return `≤ ${bounds.low.toFixed(decimals)}`;
+  if (hitSide === 'above' && bounds.high !== null) return `≥ ${bounds.high.toFixed(decimals)}`;
   if (bounds.low !== null && bounds.high !== null) {
-    return `${bounds.low.toFixed(decimals)}–${bounds.high.toFixed(decimals)}`;
+    return `≤ ${bounds.low.toFixed(decimals)} 或 ≥ ${bounds.high.toFixed(decimals)}`;
   }
-  if (bounds.low !== null) return `≥ ${bounds.low.toFixed(decimals)}`;
-  if (bounds.high !== null) return `≤ ${bounds.high.toFixed(decimals)}`;
+  if (bounds.low !== null) return `≤ ${bounds.low.toFixed(decimals)}`;
+  if (bounds.high !== null) return `≥ ${bounds.high.toFixed(decimals)}`;
   return '';
 }

@@ -1034,7 +1034,7 @@ a.tag:hover {
   white-space: nowrap;
 }
 
-.target-pill[data-state='inside'] {
+.target-pill[data-state='watching'] {
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -1278,7 +1278,7 @@ a.tag:hover {
   box-shadow: inset 0 1px 0 var(--glass-inset-highlight);
 }
 
-.target-status[data-state='inside'] {
+.target-status[data-state='watching'] {
   background: var(--accent-soft);
 }
 
@@ -1296,7 +1296,7 @@ a.tag:hover {
   background: var(--text-tertiary);
 }
 
-.target-status[data-state='inside'] .target-status__dot {
+.target-status[data-state='watching'] .target-status__dot {
   background: var(--accent);
 }
 

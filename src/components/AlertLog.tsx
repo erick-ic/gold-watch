@@ -8,10 +8,12 @@ interface AlertLogProps {
   entries: readonly AlertLogEntry[];
 }
 
-function entryAction(low: number | null, high: number | null): string {
-  if (low !== null && high !== null) return '进入目标区间';
-  if (high !== null) return '下穿上限';
-  if (low !== null) return '上穿下限';
+function entryAction(price: number, low: number | null, high: number | null): string {
+  if (low !== null && price <= low) return '跌破提醒价';
+  if (high !== null && price >= high) return '涨破提醒价';
+  if (low !== null && high !== null) return '触达提醒价';
+  if (low !== null) return '跌破提醒价';
+  if (high !== null) return '涨破提醒价';
   return '触发提醒';
 }
 
@@ -28,12 +30,12 @@ export function AlertLog({ entries }: AlertLogProps) {
       </header>
 
       {groups.length === 0 ? (
-        <p className="empty-note">暂无提醒记录。价格触及已启用的目标区间后会显示在这里。</p>
+        <p className="empty-note">暂无提醒记录。价格触及已启用的提醒价后会显示在这里。</p>
       ) : (
         <ol className="log-list">
           {groups.map((group) => {
             const meta = INSTRUMENT_MAP[group.instrument];
-            const action = entryAction(group.low, group.high);
+            const action = entryAction(group.price, group.low, group.high);
             const timeLabel = formatLogTime(group.at);
             const countLabel =
               group.count > 1
